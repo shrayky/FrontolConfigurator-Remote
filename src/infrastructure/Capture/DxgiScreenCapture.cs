@@ -27,6 +27,7 @@ public sealed class DxgiScreenCapture : IDisposable
     private bool _everReady;
     private int _createFailures;
     private bool _lastFrameHasAlphaHoles;
+    private ModeRotation _rotation = ModeRotation.Identity;
 
     /// <summary>
     /// Монотонная метка последней попытки поднять DXGI — ограничивает повторные пробы.
@@ -141,6 +142,7 @@ public sealed class DxgiScreenCapture : IDisposable
                     if (_lastFrameHasAlphaHoles)
                         return _last;
 
+                    DesktopBitmapRotation.Apply(bitmap, LogicalClockwiseDegrees());
                     _last = _encoder.EncodeDesktopBitmap(bitmap);
                     return _last;
                 }
@@ -197,6 +199,7 @@ public sealed class DxgiScreenCapture : IDisposable
                 using (output)
                 using (var output1 = output.QueryInterface<IDXGIOutput1>())
                 {
+                    _rotation = output.Description.Rotation;
                     _duplication = output1.DuplicateOutput(_device);
                 }
             }
@@ -205,9 +208,10 @@ public sealed class DxgiScreenCapture : IDisposable
             _everReady = true;
             _lastProbeTicks = Environment.TickCount64;
             _logger.LogInformation(
-                "DXGI Desktop Duplication включён: {Adapter} {Output}",
+                "DXGI Desktop Duplication включён: {Adapter} {Output}, поворот {Degrees}°",
                 target.Value.AdapterName,
-                target.Value.OutputName);
+                target.Value.OutputName,
+                LogicalClockwiseDegrees());
             return true;
         }
         catch (Exception ex)
@@ -327,5 +331,17 @@ public sealed class DxgiScreenCapture : IDisposable
         _device?.Dispose();
         _device = null;
         _lastFrameHasAlphaHoles = false;
+        _rotation = ModeRotation.Identity;
     }
+
+    /// <summary>
+    /// Градусы по DXGI_OUTPUT_DESC.Rotation, чтобы кадр совпал с логическим столом.
+    /// </summary>
+    private int LogicalClockwiseDegrees() => _rotation switch
+    {
+        ModeRotation.Rotate90 => DesktopFrameRotation.ClockwiseDegrees(2),
+        ModeRotation.Rotate180 => DesktopFrameRotation.ClockwiseDegrees(3),
+        ModeRotation.Rotate270 => DesktopFrameRotation.ClockwiseDegrees(4),
+        _ => 0
+    };
 }
