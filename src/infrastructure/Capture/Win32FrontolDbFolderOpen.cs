@@ -9,7 +9,7 @@ namespace Capture;
 public sealed class Win32FrontolDbFolderOpen(Win32KeyboardInput keyboard, ILogger<Win32FrontolDbFolderOpen> logger)
 {
     /// <summary>
-    /// Отпускает модификаторы и открывает каталог базы Frontol в проводнике.
+    /// Отпускает зажатый ввод и открывает каталог базы Frontol в проводнике.
     /// </summary>
     [SupportedOSPlatform("windows")]
     public RemoteActionResult Open(Guid sessionId)
@@ -19,7 +19,7 @@ public sealed class Win32FrontolDbFolderOpen(Win32KeyboardInput keyboard, ILogge
             if (!OperatingSystem.IsWindows())
                 return Fail(sessionId, FrontolDbFolderLaunch.NotFoundError);
 
-            keyboard.ReleaseModifiers();
+            keyboard.ReleaseAll();
             var resolved = FrontolDbFolderLaunch.ResolveOnThisMachine();
             if (!resolved.Success || resolved.Folder == null)
                 return Fail(sessionId, resolved.Error, resolved.Tried);

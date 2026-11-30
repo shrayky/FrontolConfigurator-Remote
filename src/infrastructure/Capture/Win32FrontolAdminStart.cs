@@ -9,7 +9,7 @@ namespace Capture;
 public sealed class Win32FrontolAdminStart(Win32KeyboardInput keyboard, ILogger<Win32FrontolAdminStart> logger)
 {
     /// <summary>
-    /// Отпускает модификаторы и запускает Frontol Администратор в сессии кассира.
+    /// Отпускает зажатый ввод и запускает Frontol Администратор в сессии кассира.
     /// </summary>
     [SupportedOSPlatform("windows")]
     public RemoteActionResult Start(Guid sessionId)
@@ -19,7 +19,7 @@ public sealed class Win32FrontolAdminStart(Win32KeyboardInput keyboard, ILogger<
             if (!OperatingSystem.IsWindows())
                 return Fail(sessionId, FrontolAdminLaunch.NotFoundError);
 
-            keyboard.ReleaseModifiers();
+            keyboard.ReleaseAll();
             var path = FrontolAdminLaunch.ResolveOnThisMachine();
             if (path == null)
                 return Fail(sessionId, FrontolAdminLaunch.NotFoundError);

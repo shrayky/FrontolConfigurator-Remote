@@ -37,6 +37,8 @@ public class SignalRRemoteClient
     private string _token = string.Empty;
     private int _sendingFrame;
     private CancellationTokenSource? _clipboardCts;
+    private long _lastInputTicks;
+    private Timer? _idleTimer;
 
     /// <summary>
     /// Последняя начатая сессия: нужна, чтобы возобновить стрим после автопереподключения,
@@ -144,6 +146,7 @@ public class SignalRRemoteClient
             _connection.On<RemotePointer>("RemotePointer", OnRemotePointer);
             _connection.On<RemoteStreamSettings>("RemoteStreamSettings", OnRemoteStreamSettings);
             _connection.On<RemoteClipboard>("RemoteClipboard", OnRemoteClipboard);
+            _connection.On<RemoteText>("RemoteText", OnRemoteText);
             _connection.On<RemoteKey>("RemoteKey", OnRemoteKey);
             _connection.On<RemoteTaskManager>("RemoteTaskManager", OnRemoteTaskManager);
             _connection.On<RemoteFrontolAdmin>("RemoteFrontolAdmin", OnRemoteFrontolAdmin);
@@ -152,8 +155,8 @@ public class SignalRRemoteClient
             _connection.Reconnecting += error =>
             {
                 _logger.LogWarning(error, "Переподключение к SignalR серверу...");
-                if (OperatingSystem.IsWindows())
-                    _keyboard.ReleaseModifiers();
+                ReleaseInput();
+                StopIdleWatch();
                 StopClipboardWatch();
                 _streamer.Stop();
                 return Task.CompletedTask;
@@ -243,6 +246,8 @@ public class SignalRRemoteClient
     {
         StopClipboardWatch();
         _streamer.Stop();
+        ReleaseInput();
+        StopIdleWatch();
         await _cancellationTokenSource.CancelAsync();
 
         var acquired = await _startLock.WaitAsync(TimeSpan.FromSeconds(5));
@@ -319,6 +324,8 @@ public class SignalRRemoteClient
         _logger.LogError(error, "Соединение с SignalR сервером закрыто");
         StopClipboardWatch();
         _streamer.Stop();
+        ReleaseInput();
+        StopIdleWatch();
         _logger.LogWarning(
             "Стрим остановлен из-за закрытия хаба, кадры продолжатся только после нового RemoteSessionStart");
 
@@ -374,6 +381,10 @@ public class SignalRRemoteClient
             lock (_sessionSync)
                 _persistedSessionId = sessionId;
 
+            // Перед новой сессией снимаем зажатое: Win, оставшаяся от прошлого подключения,
+            // превращает «+» кассира (закрытие чека) в Win + «+» и открывает Лупу.
+            ReleaseInput();
+            StartIdleWatch();
             _streamer.Start(sessionId, UploadFrameAsync);
             StartClipboardWatch(sessionId);
             _ = ReportCapabilitiesAsync(sessionId);
@@ -396,8 +407,8 @@ public class SignalRRemoteClient
 
             _logger.LogInformation("Остановка JPEG-стрима сессии {SessionId}", sessionId);
             ClearPersistedSession(sessionId);
-            if (OperatingSystem.IsWindows())
-                _keyboard.ReleaseModifiers();
+            ReleaseInput();
+            StopIdleWatch();
             StopClipboardWatch();
             _streamer.Stop(sessionId);
         }
@@ -446,6 +457,7 @@ public class SignalRRemoteClient
         }
 
         _logger.LogInformation("Возобновление JPEG-стрима сессии {SessionId} после переподключения", sessionId);
+        StartIdleWatch();
         _streamer.Start(sessionId, UploadFrameAsync);
         StartClipboardWatch(sessionId);
         _ = ReportCapabilitiesAsync(sessionId);
@@ -462,17 +474,89 @@ public class SignalRRemoteClient
             _streamer.ActiveSessionId,
             sessionId);
 
+    /// <summary>
+    /// Снимает зажатый ввод прошлой сессии: отпускание клавиши или кнопки мыши могло
+    /// потеряться при обрыве связи или закрытии окна оператора. Залипшая Win на кассе
+    /// открывает Лупу (Win + «+») и блокирует сеанс (Win + L).
+    /// </summary>
+    private void ReleaseInput()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        _keyboard.ReleaseAll();
+        _mouse.ReleaseButtons();
+    }
+
+    /// <summary>
+    /// Запоминает, что от оператора пришло событие ввода: от него сторож простоя
+    /// отсчитывает паузу.
+    /// </summary>
+    private void NoteInput() =>
+        Interlocked.Exchange(ref _lastInputTicks, DateTime.UtcNow.Ticks);
+
+    /// <summary>
+    /// Включает сторож простоя на время сессии: если отпускание клавиши или кнопки мыши
+    /// потерялось, через <see cref="InputIdlePolicy.ReleaseAfter"/> оно снимется само.
+    /// </summary>
+    private void StartIdleWatch()
+    {
+        NoteInput();
+        _idleTimer ??= new Timer(_ => ReleaseOnIdle(), null, Timeout.Infinite, Timeout.Infinite);
+        _idleTimer.Change(InputIdlePolicy.CheckInterval, InputIdlePolicy.CheckInterval);
+    }
+
+    private void StopIdleWatch() =>
+        _idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+
+    /// <summary>
+    /// Отпускает зажатое, если оператор давно ничего не присылал: значит keyup или mouseup
+    /// потерялся, и касса осталась с нажатой клавишей или кнопкой.
+    /// </summary>
+    private void ReleaseOnIdle()
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            var last = new DateTime(Interlocked.Read(ref _lastInputTicks), DateTimeKind.Utc);
+            var idle = DateTime.UtcNow - last;
+            var hasPressed = _keyboard.HasPressed || _mouse.HasPressed;
+            if (!InputIdlePolicy.ShouldRelease(idle, hasPressed))
+                return;
+
+            _logger.LogWarning(
+                "Нет удалённого ввода {IdleSeconds:F0} с, отпускаем зажатое: клавиши={Keys}, кнопки мыши={Buttons}",
+                idle.TotalSeconds,
+                _keyboard.HasPressed,
+                _mouse.HasPressed);
+
+            ReleaseInput();
+            // Иначе следующая проверка снова увидит тот же простой и повторит отпускание.
+            NoteInput();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Ошибка сторожа простоя ввода");
+        }
+    }
+
     private void OnRemoteControllerChanged(JsonElement sessionId, JsonElement controllerUserLogin)
     {
         _logger.LogInformation(
             "Получено RemoteControllerChanged. SessionId: {SessionId}, Controller: {Controller}",
             sessionId, controllerUserLogin);
+
+        // Управление перешло другому оператору: его предшественник мог оставить ввод зажатым.
+        ReleaseInput();
     }
 
     private void OnRemotePointer(RemotePointer pointer)
     {
         try
         {
+            NoteInput();
             if (!ShouldApplyInput(pointer.SessionId) || !OperatingSystem.IsWindows())
                 return;
 
@@ -524,6 +608,7 @@ public class SignalRRemoteClient
     {
         try
         {
+            NoteInput();
             if (!ShouldApplyInput(key.SessionId) || !OperatingSystem.IsWindows())
                 return;
 
@@ -532,6 +617,28 @@ public class SignalRRemoteClient
         catch (Exception ex)
         {
             _logger.LogError(ex, "Ошибка обработки RemoteKey");
+        }
+    }
+
+    /// <summary>
+    /// Вводит символы с мягкой клавиатуры оператора; текст в лог не пишется.
+    /// </summary>
+    private void OnRemoteText(RemoteText text)
+    {
+        try
+        {
+            NoteInput();
+            if (text == null
+                || !ShouldApplyInput(text.SessionId)
+                || !TextInputGuard.IsAllowed(text.Text)
+                || !OperatingSystem.IsWindows())
+                return;
+
+            _keyboard.ApplyText(text.Text);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Ошибка обработки RemoteText");
         }
     }
 
@@ -695,7 +802,8 @@ public class SignalRRemoteClient
             {
                 SessionId = sessionId,
                 StreamSettings = true,
-                Clipboard = true
+                Clipboard = true,
+                TextInput = true
             });
         }
         catch (Exception ex)

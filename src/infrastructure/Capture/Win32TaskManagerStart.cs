@@ -8,7 +8,7 @@ namespace Capture;
 public sealed class Win32TaskManagerStart(Win32KeyboardInput keyboard, ILogger<Win32TaskManagerStart> logger)
 {
     /// <summary>
-    /// Отпускает модификаторы и запускает диспетчер задач в сессии кассира.
+    /// Отпускает зажатый ввод и запускает диспетчер задач в сессии кассира.
     /// </summary>
     [SupportedOSPlatform("windows")]
     public void Start()
@@ -18,7 +18,7 @@ public sealed class Win32TaskManagerStart(Win32KeyboardInput keyboard, ILogger<W
 
         try
         {
-            keyboard.ReleaseModifiers();
+            keyboard.ReleaseAll();
             Process.Start(new ProcessStartInfo
             {
                 FileName = TaskManagerLaunch.FileName,

@@ -24,7 +24,7 @@ public class KeyboardSendFlagsTests
     }
 
     /// <summary>
-    /// Стрелки, Delete, правый Ctrl — extended, иначе Windows шлёт не ту клавишу.
+    /// Стрелки, Delete, правый Ctrl и Win/Menu — extended, иначе Windows шлёт не ту клавишу.
     /// </summary>
     [Theory]
     [InlineData(0x25)]
@@ -34,6 +34,9 @@ public class KeyboardSendFlagsTests
     [InlineData(0x2E)]
     [InlineData(0xA3)]
     [InlineData(0xA5)]
+    [InlineData(0x5B)]
+    [InlineData(0x5C)]
+    [InlineData(0x5D)]
     public void From_extended_клавиши(int vk)
     {
         Assert.Equal(KeyboardSendFlags.Extended, KeyboardSendFlags.From(down: true, vk: vk));
@@ -53,11 +56,40 @@ public class KeyboardSendFlagsTests
     }
 
     /// <summary>
-    /// Перед диспетчером и при стопе сессии отпускаем оба Ctrl, Alt и Shift.
+    /// Win и Menu — системные: их держим по таймауту, а не до отпускания клиентом.
+    /// </summary>
+    [Theory]
+    [InlineData(0x5B, true)]
+    [InlineData(0x5C, true)]
+    [InlineData(0x5D, true)]
+    [InlineData(0xA2, false)]
+    [InlineData(0x41, false)]
+    public void IsSystemKey_только_win_и_menu(int vk, bool expected)
+    {
+        Assert.Equal(expected, KeyboardSendFlags.IsSystemKey(vk));
+    }
+
+    /// <summary>
+    /// «+»/«−» (верхний ряд и цифровой блок) — клавиши зума: с зажатой Win это Лупа.
+    /// </summary>
+    [Theory]
+    [InlineData(0xBB, true)]
+    [InlineData(0x6B, true)]
+    [InlineData(0xBD, true)]
+    [InlineData(0x6D, true)]
+    [InlineData(0x41, false)]
+    [InlineData(0xA0, false)]
+    public void IsZoomKey_плюс_и_минус(int vk, bool expected)
+    {
+        Assert.Equal(expected, KeyboardSendFlags.IsZoomKey(vk));
+    }
+
+    /// <summary>
+    /// Перед диспетчером и при стопе сессии отпускаем Ctrl, Alt, Shift, оба Win и Menu.
     /// </summary>
     [Fact]
-    public void ModifierVirtualKeys_левые_и_правые_ctrl_alt_shift()
+    public void ReleaseVirtualKeys_модификаторы_и_системные()
     {
-        Assert.Equal([0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5], KeyboardSendFlags.ModifierVirtualKeys);
+        Assert.Equal([0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x5D], KeyboardSendFlags.ReleaseVirtualKeys);
     }
 }
