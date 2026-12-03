@@ -57,7 +57,9 @@ public sealed class Win32KeyboardInput(ILogger<Win32KeyboardInput> logger) : IDi
     }
 
     /// <summary>
-    /// Вводит символы как Unicode: раскладка кассы на них не влияет.
+    /// Вводит символы на кассе. Сначала пробует обычные VK-события — их касса принимает
+    /// так же, как физическую клавиатуру; если символа нет в раскладке кассы, кладёт
+    /// WM_CHAR в сфокусированное окно, и только в крайнем случае — Unicode-инъекцию.
     /// Содержимое в лог не пишется — там может быть пароль.
     /// </summary>
     [SupportedOSPlatform("windows")]
@@ -66,16 +68,116 @@ public sealed class Win32KeyboardInput(ILogger<Win32KeyboardInput> logger) : IDi
         if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(text))
             return;
 
-        var inputs = new NativeMethods.Input[text.Length * 2];
-        for (var index = 0; index < text.Length; index++)
+        lock (_sync)
         {
-            inputs[index * 2] = UnicodeInput(text[index], down: true);
-            inputs[index * 2 + 1] = UnicodeInput(text[index], down: false);
-        }
+            var foreground = NativeMethods.GetForegroundWindow();
+            var threadId = foreground != IntPtr.Zero
+                ? NativeMethods.GetWindowThreadProcessId(foreground, out _)
+                : 0;
+            var layout = threadId != 0 ? NativeMethods.GetKeyboardLayout(threadId) : IntPtr.Zero;
 
+            var viaKeys = 0;
+            var viaMessage = 0;
+            var viaUnicode = 0;
+
+            foreach (var symbol in text)
+            {
+                if (TryTypeAsKey(symbol, layout))
+                {
+                    viaKeys++;
+                    continue;
+                }
+
+                if (TryPostChar(symbol, threadId, foreground))
+                {
+                    viaMessage++;
+                    continue;
+                }
+
+                SendUnicodeChar(symbol);
+                viaUnicode++;
+            }
+
+            // По этой строке видно, что текст дошёл до агента и каким путём вводился.
+            logger.LogInformation(
+                "Текст оператора: {Count} симв. (клавиши {Keys}, WM_CHAR {Messages}, Unicode {Unicode})",
+                text.Length, viaKeys, viaMessage, viaUnicode);
+        }
+    }
+
+    /// <summary>
+    /// Печатает символ обычным нажатием клавиши в текущей раскладке кассы.
+    /// VkKeyScanEx возвращает -1, если символа в этой раскладке нет.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private bool TryTypeAsKey(char symbol, IntPtr layout)
+    {
+        if (layout == IntPtr.Zero)
+            return false;
+
+        var mapped = NativeMethods.VkKeyScanEx(symbol, layout);
+        if (mapped == -1)
+            return false;
+
+        var vk = mapped & 0xFF;
+        if (!KeyboardSendFlags.ShouldSend(vk))
+            return false;
+
+        var state = (mapped >> 8) & 0xFF;
+        var shift = (state & 1) != 0;
+        var control = (state & 2) != 0;
+        var alt = (state & 4) != 0;
+
+        try
+        {
+            if (shift) Send(0xA0, down: true);
+            if (control) Send(0xA2, down: true);
+            if (alt) Send(0xA4, down: true);
+
+            var pressed = Send(vk, down: true);
+            Send(vk, down: false);
+            return pressed;
+        }
+        finally
+        {
+            if (alt) Send(0xA4, down: false);
+            if (control) Send(0xA2, down: false);
+            if (shift) Send(0xA0, down: false);
+        }
+    }
+
+    /// <summary>
+    /// Кладёт WM_CHAR прямо в сфокусированный контрол: клавиатурные хуки,
+    /// отбрасывающие инъекцию, такое сообщение не видят.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private static bool TryPostChar(char symbol, uint threadId, IntPtr foreground)
+    {
+        if (threadId == 0)
+            return false;
+
+        var info = new NativeMethods.GuiThreadInfo
+        {
+            cbSize = Marshal.SizeOf<NativeMethods.GuiThreadInfo>()
+        };
+
+        if (!NativeMethods.GetGUIThreadInfo(threadId, ref info))
+            return false;
+
+        var target = info.hwndFocus != IntPtr.Zero ? info.hwndFocus : foreground;
+        if (target == IntPtr.Zero)
+            return false;
+
+        return NativeMethods.PostMessage(target, NativeMethods.WM_CHAR, (IntPtr)(int)symbol, (IntPtr)1);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void SendUnicodeChar(char symbol)
+    {
+        var inputs = new[] { UnicodeInput(symbol, down: true), UnicodeInput(symbol, down: false) };
         var sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.Input>());
         if (sent == 0)
-            logger.LogWarning("SendInput не ввёл текст, код {Error}", Marshal.GetLastWin32Error());
+            logger.LogWarning("SendInput не ввёл символ, код {Error}", Marshal.GetLastWin32Error());
     }
 
     [SupportedOSPlatform("windows")]
