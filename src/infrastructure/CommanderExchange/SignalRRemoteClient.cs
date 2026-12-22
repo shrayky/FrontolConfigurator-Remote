@@ -4,20 +4,15 @@ using Domain.RemoteDesktop;
 using Domain.RemoteDesktop.Dto;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Net.Http;
-using System.Text.Json;
 
 namespace CommanderExchange;
 
 public class SignalRRemoteClient
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
-
     private readonly ILogger<SignalRRemoteClient> _logger;
     private readonly Parameters _parameters;
     private readonly JpegSessionStreamer _streamer;
@@ -39,6 +34,7 @@ public class SignalRRemoteClient
     private CancellationTokenSource? _clipboardCts;
     private long _lastInputTicks;
     private Timer? _idleTimer;
+    private string _protocol = "json";
 
     /// <summary>
     /// Последняя начатая сессия: нужна, чтобы возобновить стрим после автопереподключения,
@@ -124,66 +120,27 @@ public class SignalRRemoteClient
 
             await DisposeConnectionUnlockedAsync();
 
-            _connection = new HubConnectionBuilder()
-                .WithUrl(_hubUrl, options =>
-                {
-                    options.Transports = HttpTransportType.WebSockets;
-                    options.HttpMessageHandlerFactory = _ => CreateHubHttpHandler();
-                    if (ForceHttp11MessageHandler.IsRequiredOnThisOs)
-                        ForceHttp11MessageHandler.ApplyLegacyOsHubOptions(options, CreateHubHttpHandler);
-                })
-                .WithAutomaticReconnect(RemoteHubConnectPolicy.ReconnectDelays)
-                .Build();
-
-            _connection.HandshakeTimeout = RemoteHubConnectPolicy.HandshakeTimeout;
-            _connection.ServerTimeout = RemoteHubConnectPolicy.ServerTimeout;
-            _connection.KeepAliveInterval = RemoteHubConnectPolicy.KeepAliveInterval;
-
-            _connection.On<string>("RemoteRegistered", OnRemoteRegistered);
-            _connection.On<JsonElement>("RemoteSessionStart", OnRemoteSessionStart);
-            _connection.On<JsonElement>("RemoteSessionStop", OnRemoteSessionStop);
-            _connection.On<JsonElement, JsonElement>("RemoteControllerChanged", OnRemoteControllerChanged);
-            _connection.On<RemotePointer>("RemotePointer", OnRemotePointer);
-            _connection.On<RemoteStreamSettings>("RemoteStreamSettings", OnRemoteStreamSettings);
-            _connection.On<RemoteClipboard>("RemoteClipboard", OnRemoteClipboard);
-            _connection.On<RemoteText>("RemoteText", OnRemoteText);
-            _connection.On<RemoteKey>("RemoteKey", OnRemoteKey);
-            _connection.On<RemoteTaskManager>("RemoteTaskManager", OnRemoteTaskManager);
-            _connection.On<RemoteFrontolAdmin>("RemoteFrontolAdmin", OnRemoteFrontolAdmin);
-            _connection.On<RemoteFrontolDbFolder>("RemoteFrontolDbFolder", OnRemoteFrontolDbFolder);
-
-            _connection.Reconnecting += error =>
+            _connection = CreateConnection(useMessagePack: true);
+            _protocol = "messagepack";
+            try
             {
-                _logger.LogWarning(error, "Переподключение к SignalR серверу...");
-                ReleaseInput();
-                StopIdleWatch();
-                StopClipboardWatch();
-                _streamer.Stop();
-                return Task.CompletedTask;
-            };
-
-            _connection.Reconnected += connectionId =>
+                await _connection.StartAsync(_cancellationTokenSource.Token);
+            }
+            catch (Exception ex) when (!_cancellationTokenSource.IsCancellationRequested)
             {
-                _logger.LogInformation("Переподключено к SignalR серверу. ConnectionId: {ConnectionId}", connectionId);
-                _ = Task.Run(async () =>
-                {
-                    await RegisterRemoteAsync();
-                    await TryResumeSessionAsync();
-                });
-                return Task.CompletedTask;
-            };
+                // Старый Командер не знает MessagePack: переходим на JSON, чтобы не терять кассу.
+                _logger.LogDebug(ex, "Не удалось подключиться по MessagePack, пробуем JSON");
+                await DisposeConnectionUnlockedAsync();
+                _connection = CreateConnection(useMessagePack: false);
+                _protocol = "json";
+                await _connection.StartAsync(_cancellationTokenSource.Token);
+                _logger.LogInformation("Сервер не поддержал MessagePack, используется протокол JSON");
+            }
 
-            _closedHandler = error =>
-            {
-                _ = Task.Run(() => OnConnectionClosed(error));
-                return Task.CompletedTask;
-            };
-            _connection.Closed += _closedHandler;
-
-            await _connection.StartAsync(_cancellationTokenSource.Token);
+            AttachClosedHandler(_connection);
             _logger.LogInformation(
-                "Подключено к SignalR серверу: {HubUrl} за {ElapsedMs} мс",
-                _hubUrl, connectWatch.ElapsedMilliseconds);
+                "Подключено к SignalR серверу: {HubUrl} за {ElapsedMs} мс, протокол {Protocol}",
+                _hubUrl, connectWatch.ElapsedMilliseconds, _protocol);
 
             await RegisterRemoteAsync();
         }
@@ -367,16 +324,17 @@ public class SignalRRemoteClient
         _logger.LogInformation("Remote-модуль зарегистрирован на сервере. Token: {Token}", token);
     }
 
-    private void OnRemoteSessionStart(JsonElement payload)
+    private void OnRemoteSessionStart(RemoteSessionStart payload)
     {
         try
         {
-            if (!TryGetSessionId(payload, out var sessionId))
+            if (payload == null || payload.SessionId == Guid.Empty)
             {
                 _logger.LogWarning("RemoteSessionStart без sessionId: {Payload}", payload);
                 return;
             }
 
+            var sessionId = payload.SessionId;
             _logger.LogInformation("Старт JPEG-стрима сессии {SessionId}", sessionId);
             lock (_sessionSync)
                 _persistedSessionId = sessionId;
@@ -385,7 +343,7 @@ public class SignalRRemoteClient
             // превращает «+» кассира (закрытие чека) в Win + «+» и открывает Лупу.
             ReleaseInput();
             StartIdleWatch();
-            _streamer.Start(sessionId, UploadFrameAsync);
+            _streamer.Start(sessionId, UploadFrameAsync, ReportMetricsAsync);
             StartClipboardWatch(sessionId);
             _ = ReportCapabilitiesAsync(sessionId);
         }
@@ -395,13 +353,13 @@ public class SignalRRemoteClient
         }
     }
 
-    private void OnRemoteSessionStop(JsonElement payload)
+    private void OnRemoteSessionStop(Guid sessionId)
     {
         try
         {
-            if (!TryGetSessionId(payload, out var sessionId))
+            if (sessionId == Guid.Empty)
             {
-                _logger.LogWarning("RemoteSessionStop без sessionId: {Payload}", payload);
+                _logger.LogWarning("RemoteSessionStop без sessionId");
                 return;
             }
 
@@ -458,7 +416,7 @@ public class SignalRRemoteClient
 
         _logger.LogInformation("Возобновление JPEG-стрима сессии {SessionId} после переподключения", sessionId);
         StartIdleWatch();
-        _streamer.Start(sessionId, UploadFrameAsync);
+        _streamer.Start(sessionId, UploadFrameAsync, ReportMetricsAsync);
         StartClipboardWatch(sessionId);
         _ = ReportCapabilitiesAsync(sessionId);
         await Task.CompletedTask;
@@ -542,7 +500,7 @@ public class SignalRRemoteClient
         }
     }
 
-    private void OnRemoteControllerChanged(JsonElement sessionId, JsonElement controllerUserLogin)
+    private void OnRemoteControllerChanged(Guid sessionId, string controllerUserLogin)
     {
         _logger.LogInformation(
             "Получено RemoteControllerChanged. SessionId: {SessionId}, Controller: {Controller}",
@@ -788,6 +746,28 @@ public class SignalRRemoteClient
     }
 
     /// <summary>
+    /// Отправляет агрегированные метрики стрима на Командер; протокол берётся у текущего соединения.
+    /// </summary>
+    private async Task ReportMetricsAsync(RemoteAgentMetrics metrics, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (_connection == null || _connection.State != HubConnectionState.Connected)
+                return;
+
+            metrics.Protocol = _protocol;
+            await _connection.SendAsync("ReportMetrics", metrics, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Ошибка отправки метрик сессии {SessionId}", metrics.SessionId);
+        }
+    }
+
+    /// <summary>
     /// Сообщает Командеру, что агент умеет пресеты потока и текстовый буфер: без этого
     /// окно оператора прячет списки качества и блок буфера.
     /// </summary>
@@ -839,29 +819,75 @@ public class SignalRRemoteClient
             _ => RemoteConnectionPhase.Disconnected
         };
 
-    private static bool TryGetSessionId(JsonElement payload, out Guid sessionId)
+    /// <summary>
+    /// Собирает подключение к хабу remote с обработчиками; протокол выбирается при создании.
+    /// </summary>
+    private HubConnection CreateConnection(bool useMessagePack)
     {
-        sessionId = Guid.Empty;
+        var builder = new HubConnectionBuilder()
+            .WithUrl(_hubUrl, options =>
+            {
+                options.Transports = HttpTransportType.WebSockets;
+                options.HttpMessageHandlerFactory = _ => CreateHubHttpHandler();
+                if (ForceHttp11MessageHandler.IsRequiredOnThisOs)
+                    ForceHttp11MessageHandler.ApplyLegacyOsHubOptions(options, CreateHubHttpHandler);
+            });
 
-        if (payload.ValueKind == JsonValueKind.String)
-            return payload.TryGetGuid(out sessionId);
+        if (useMessagePack)
+            builder.AddMessagePackProtocol();
 
-        if (payload.ValueKind != JsonValueKind.Object)
-            return false;
+        var connection = builder
+            .WithAutomaticReconnect(RemoteHubConnectPolicy.ReconnectDelays)
+            .Build();
 
-        if (payload.TryGetProperty("sessionId", out var property) && property.TryGetGuid(out sessionId))
-            return true;
+        connection.HandshakeTimeout = RemoteHubConnectPolicy.HandshakeTimeout;
+        connection.ServerTimeout = RemoteHubConnectPolicy.ServerTimeout;
+        connection.KeepAliveInterval = RemoteHubConnectPolicy.KeepAliveInterval;
 
-        var parsed = payload.Deserialize<SessionIdPayload>(JsonOptions);
-        if (parsed == null || parsed.SessionId == Guid.Empty)
-            return false;
+        connection.On<string>("RemoteRegistered", OnRemoteRegistered);
+        connection.On<RemoteSessionStart>("RemoteSessionStart", OnRemoteSessionStart);
+        connection.On<Guid>("RemoteSessionStop", OnRemoteSessionStop);
+        connection.On<Guid, string>("RemoteControllerChanged", OnRemoteControllerChanged);
+        connection.On<RemotePointer>("RemotePointer", OnRemotePointer);
+        connection.On<RemoteStreamSettings>("RemoteStreamSettings", OnRemoteStreamSettings);
+        connection.On<RemoteClipboard>("RemoteClipboard", OnRemoteClipboard);
+        connection.On<RemoteText>("RemoteText", OnRemoteText);
+        connection.On<RemoteKey>("RemoteKey", OnRemoteKey);
+        connection.On<RemoteTaskManager>("RemoteTaskManager", OnRemoteTaskManager);
+        connection.On<RemoteFrontolAdmin>("RemoteFrontolAdmin", OnRemoteFrontolAdmin);
+        connection.On<RemoteFrontolDbFolder>("RemoteFrontolDbFolder", OnRemoteFrontolDbFolder);
 
-        sessionId = parsed.SessionId;
-        return true;
+        connection.Reconnecting += error =>
+        {
+            _logger.LogWarning(error, "Переподключение к SignalR серверу...");
+            ReleaseInput();
+            StopIdleWatch();
+            StopClipboardWatch();
+            _streamer.Stop();
+            return Task.CompletedTask;
+        };
+
+        connection.Reconnected += connectionId =>
+        {
+            _logger.LogInformation("Переподключено к SignalR серверу. ConnectionId: {ConnectionId}", connectionId);
+            _ = Task.Run(async () =>
+            {
+                await RegisterRemoteAsync();
+                await TryResumeSessionAsync();
+            });
+            return Task.CompletedTask;
+        };
+
+        return connection;
     }
 
-    private sealed class SessionIdPayload
+    private void AttachClosedHandler(HubConnection connection)
     {
-        public Guid SessionId { get; set; }
+        _closedHandler = error =>
+        {
+            _ = Task.Run(() => OnConnectionClosed(error));
+            return Task.CompletedTask;
+        };
+        connection.Closed += _closedHandler;
     }
 }
