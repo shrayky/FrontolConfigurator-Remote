@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Domain.RemoteDesktop;
 using Domain.RemoteDesktop.Dto;
 using Microsoft.Extensions.Logging;
@@ -57,7 +58,10 @@ public sealed class JpegSessionStreamer
     /// <summary>
     /// Запускает цикл захвата экрана и отправки JPEG для сессии (политика ограничивает до ~15 кадр/с).
     /// </summary>
-    public void Start(Guid sessionId, Func<RemoteJpegFrame, CancellationToken, Task<bool>> sendFrame)
+    public void Start(
+        Guid sessionId,
+        Func<RemoteJpegFrame, CancellationToken, Task<bool>> sendFrame,
+        Func<RemoteAgentMetrics, CancellationToken, Task>? reportMetrics = null)
     {
         CancellationTokenSource cts;
         lock (_sync)
@@ -69,7 +73,7 @@ public sealed class JpegSessionStreamer
         }
 
         var token = cts.Token;
-        _ = Task.Run(() => RunAsync(sessionId, sendFrame, token, cts), token);
+        _ = Task.Run(() => RunAsync(sessionId, sendFrame, reportMetrics, token, cts), token);
     }
 
     /// <summary>
@@ -133,14 +137,19 @@ public sealed class JpegSessionStreamer
     private async Task RunAsync(
         Guid sessionId,
         Func<RemoteJpegFrame, CancellationToken, Task<bool>> sendFrame,
+        Func<RemoteAgentMetrics, CancellationToken, Task>? reportMetrics,
         CancellationToken token,
         CancellationTokenSource cts)
     {
         var policy = new FrameSendPolicy();
+        var collector = new AgentMetricsCollector();
         var lastEmptyLog = DateTime.MinValue;
         var firstSendLogged = false;
         var faulted = false;
         Exception? failure = null;
+        var metricsNow = DateTime.UtcNow;
+        var lastMetricsReport = metricsNow;
+        collector.Reset(metricsNow);
         try
         {
             while (!token.IsCancellationRequested)
@@ -155,34 +164,73 @@ public sealed class JpegSessionStreamer
                     continue;
                 }
 
+                var captureWatch = Stopwatch.StartNew();
                 var (width, height, jpeg) = _capture.Capture();
+                captureWatch.Stop();
                 var utcNow = DateTime.UtcNow;
+                var captureMs = captureWatch.Elapsed.TotalMilliseconds;
 
-                if (jpeg.Length == 0 && utcNow - lastEmptyLog >= TimeSpan.FromSeconds(5))
+                if (jpeg.Length == 0)
                 {
-                    lastEmptyLog = utcNow;
-                    _logger.LogWarning(
-                        "Пустой JPEG-кадр сессии {SessionId}: захват экрана недоступен (возможно Session 0)",
-                        sessionId);
+                    collector.RecordEmptyCapture();
+                    if (utcNow - lastEmptyLog >= TimeSpan.FromSeconds(5))
+                    {
+                        lastEmptyLog = utcNow;
+                        _logger.LogWarning(
+                            "Пустой JPEG-кадр сессии {SessionId}: захват экрана недоступен (возможно Session 0)",
+                            sessionId);
+                    }
+                }
+                else
+                {
+                    collector.RecordCapture(captureMs, jpeg.Length);
                 }
 
                 if (policy.ShouldSend(jpeg, utcNow))
                 {
+                    var sendWatch = Stopwatch.StartNew();
                     var sent = await sendFrame(new RemoteJpegFrame
                     {
                         SessionId = sessionId,
                         Width = width,
                         Height = height,
-                        Jpeg = jpeg
+                        Jpeg = jpeg,
+                        CapturedAtUnixMs = new DateTimeOffset(utcNow).ToUnixTimeMilliseconds()
                     }, token);
+                    sendWatch.Stop();
 
                     if (sent && !firstSendLogged)
                     {
+                        collector.RecordSent(jpeg.Length, sendWatch.Elapsed.TotalMilliseconds);
                         firstSendLogged = true;
                         _logger.LogInformation(
                             "Первый JPEG-кадр сессии {SessionId}: {Width}x{Height}, {Bytes} байт",
                             sessionId, width, height, jpeg.Length);
                     }
+                    else if (sent)
+                    {
+                        collector.RecordSent(jpeg.Length, sendWatch.Elapsed.TotalMilliseconds);
+                    }
+                    else
+                    {
+                        collector.RecordDropped();
+                    }
+                }
+                else
+                {
+                    collector.RecordSkipped();
+                }
+
+                if (reportMetrics != null && utcNow - lastMetricsReport >= AgentMetricsCollector.ReportInterval)
+                {
+                    lastMetricsReport = utcNow;
+                    var metrics = collector.Snapshot(
+                        sessionId,
+                        _settings.Quality,
+                        _settings.MaxSide,
+                        intervalMs,
+                        utcNow);
+                    _ = ReportMetricsAsync(sessionId, reportMetrics, metrics, token);
                 }
 
                 await Task.Delay(intervalMs, token);
@@ -200,6 +248,28 @@ public sealed class JpegSessionStreamer
         finally
         {
             EndSession(sessionId, cts, faulted, failure);
+        }
+    }
+
+    /// <summary>
+    /// Отправка метрик не должна тормозить захват кадров: ошибка транспорта только пишется в лог.
+    /// </summary>
+    private async Task ReportMetricsAsync(
+        Guid sessionId,
+        Func<RemoteAgentMetrics, CancellationToken, Task> reportMetrics,
+        RemoteAgentMetrics metrics,
+        CancellationToken token)
+    {
+        try
+        {
+            await reportMetrics(metrics, token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Не удалось отправить метрики сессии {SessionId}", sessionId);
         }
     }
 }
