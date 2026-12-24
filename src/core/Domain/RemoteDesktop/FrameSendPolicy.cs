@@ -12,11 +12,11 @@ public class FrameSendPolicy
     private DateTime _lastSend = DateTime.MinValue;
 
     /// <summary>
-    /// Принимает только интервалы пресетов: другое число оставило бы поток без ограничения.
+    /// Принимает интервалы из безопасного диапазона: слишком малое число оставило бы поток без ограничения.
     /// </summary>
     public void SetIntervalMs(int intervalMs)
     {
-        if (intervalMs is 40 or 67 or 200)
+        if (StreamSettingsGuard.IsIntervalAllowed(intervalMs))
             _intervalMs = intervalMs;
     }
 

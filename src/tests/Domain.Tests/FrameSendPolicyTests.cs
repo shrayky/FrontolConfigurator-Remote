@@ -111,4 +111,16 @@ public class FrameSendPolicyTests
         Assert.False(policy.ShouldSend(JpegB, now.AddMilliseconds(30)));
         Assert.True(policy.ShouldSend(JpegB, now.AddMilliseconds(67)));
     }
+
+    [Fact]
+    public void адаптивный_интервал_внутри_диапазона_применяется()
+    {
+        var policy = new FrameSendPolicy();
+        policy.SetIntervalMs(100);
+        var now = new DateTime(2026, 8, 19, 12, 0, 0, DateTimeKind.Utc);
+
+        Assert.True(policy.ShouldSend(JpegA, now));
+        Assert.False(policy.ShouldSend(JpegB, now.AddMilliseconds(67)));
+        Assert.True(policy.ShouldSend(JpegB, now.AddMilliseconds(100)));
+    }
 }
